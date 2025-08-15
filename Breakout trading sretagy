@@ -1,0 +1,263 @@
+import requests
+import time
+from SmartApi import SmartConnect
+import pyotp
+import logging
+import sys
+from datetime import datetime, timedelta
+
+# ====== CONFIG ======
+api_key     = "qCBprT9x"          # Updated API key as requested
+client_code = "S2005637"
+mpin        = "3320"
+totp_secret = "ILZOXYMZ73QDHUIN3OYWOZ3YNE"
+
+exchange           = "NFO"
+index_name         = "NIFTY"    # NIFTY / BANKNIFTY
+transaction_type   = "BUY"
+order_type         = "MARKET"
+lots               = 1
+lot_size           = 75 if index_name == "NIFTY" else 15
+stop_loss_points   = 10
+target_points      = 20
+trail_step_points  = 2    # Trigger for trailing SL and target shift
+profit_buffer      = 5    # Profit points after which SL moves to breakeven
+dry_run            = True
+check_interval     = 300  # 5 minutes
+max_trades_per_day = 3
+
+upper_breakout = 25000
+lower_breakout = 24500
+
+# ====== LOGGING ======
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s - %(levelname)s - %(message)s")
+logger = logging.getLogger()
+
+active_positions = {}
+
+# ====== Helpers ======
+def nse_headers():
+    return {"user-agent": "Mozilla/5.0", "accept-language": "en-US,en;q=0.9"}
+
+def get_master_list():
+    url = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
+    r = requests.get(url)
+    r.raise_for_status()
+    return r.json()
+
+def get_spot_token(index, data):
+    for item in data:
+        if item["symbol"] == index and item["name"] == index and item["exch_seg"] == "NSE":
+            return item["token"]
+    return None
+
+def get_strikes(data, index):
+    return sorted({int(float(item["strike"])) for item in data if item["exch_seg"] == "NFO" and item["name"] == index and item["instrumenttype"] == "OPTIDX"})
+
+def nearest_expiry(data, index):
+    today = datetime.now()
+    expiries = {datetime.strptime(item["expiry"], "%d%b%Y") for item in data if item["exch_seg"] == "NFO" and item["name"] == index}
+    return min([e for e in expiries if e >= today]).strftime("%d-%b-%y").upper()
+
+def to_symbol(index, expiry, strike, opt):
+    d, m, y = expiry.split('-')
+    return f"{index}{d}{m.upper()}{y}{strike}{opt}"
+
+def get_pcr(symbol="NIFTY"):
+    url = f"https://www.nseindia.com/api/option-chain-indices?symbol={symbol}"
+    s = requests.Session()
+    s.get("https://www.nseindia.com", headers=nse_headers())
+    data = s.get(url, headers=nse_headers()).json()
+    ce_oi = sum([i["CE"]["openInterest"] for i in data["records"]["data"] if "CE" in i])
+    pe_oi = sum([i["PE"]["openInterest"] for i in data["records"]["data"] if "PE" in i])
+    return round(pe_oi / ce_oi, 2) if ce_oi else 0, data
+
+def get_fii_dii():
+    url = "https://www.nseindia.com/api/fiidiiTradeReact"
+    s = requests.Session()
+    s.get("https://www.nseindia.com", headers=nse_headers())
+    data = s.get(url, headers=nse_headers()).json()
+    latest = data[0]
+    return float(latest["fiiNet"]), float(latest["diiNet"])
+
+def analyze_oi(chain, opt_type):
+    signals = []
+    for item in chain["records"]["data"]:
+        if opt_type in item:
+            coi = item[opt_type]["changeinOpenInterest"]
+            cltp = item[opt_type]["change"]
+            if cltp > 0 and coi > 0:
+                sig = "Long Buildup"
+            elif cltp < 0 and coi > 0:
+                sig = "Short Buildup"
+            elif cltp > 0 and coi < 0:
+                sig = "Short Covering"
+            elif cltp < 0 and coi < 0:
+                sig = "Long Unwinding"
+            else:
+                sig = "Neutral"
+            signals.append(sig)
+    return max(set(signals), key=signals.count) if signals else "Neutral"
+
+def get_candle_data(smart, symbol_token, interval="5minute", duration_days=1):
+    to_dt = datetime.now()
+    from_dt = to_dt - timedelta(days=duration_days)
+    candles = smart.getCandleData(exchange=exchange, symboltoken=symbol_token, interval=interval,
+                                  fromDate=from_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                                  toDate=to_dt.strftime("%Y-%m-%d %H:%M:%S"))
+    return candles
+
+def calculate_ma14(candles):
+    closes = [c[4] for c in candles]  # Close price is index 4
+    if len(closes) < 14:
+        return None
+    return sum(closes[-14:]) / 14
+
+# ====== Order Management ======
+def place_order(smart, sym, token, ltp, opt_type):
+    op = {
+        "variety": "NORMAL",
+        "tradingsymbol": sym,
+        "symboltoken": token,
+        "transactiontype": transaction_type if opt_type == "BUY" else "SELL",
+        "exchange": exchange,
+        "ordertype": order_type,
+        "producttype": "MIS",
+        "duration": "DAY",
+        "price": "0",
+        "squareoff": str(target_points),
+        "stoploss": str(stop_loss_points),
+        "quantity": lots * lot_size
+    }
+    if dry_run:
+        logger.info(f"🔹 DRY RUN — {transaction_type if opt_type == 'BUY' else 'SELL'} {sym} @ {ltp}")
+    else:
+        oid = smart.placeOrder(op)
+        logger.info(f"✅ Order placed: {oid}")
+
+    # Add to active positions for trailing management
+    active_positions[sym] = {
+        "entry": ltp,
+        "sl_price": round(ltp - stop_loss_points if opt_type == "BUY" else ltp + stop_loss_points, 1),
+        "target_price": round(ltp + target_points if opt_type == "BUY" else ltp - target_points, 1),
+        "token": token,
+        "opt": opt_type
+    }
+
+def close_position(trade_api, sym, pos):
+    side = "SELL" if pos["opt"] == "BUY" else "BUY"
+    if not dry_run:
+        trade_api.placeOrder({
+            "variety": "NORMAL",
+            "tradingsymbol": sym,
+            "symboltoken": pos["token"],
+            "transactiontype": side,
+            "exchange": exchange,
+            "ordertype": "MARKET",
+            "producttype": "MIS",
+            "duration": "DAY",
+            "price": "0",
+            "quantity": lots * lot_size
+        })
+    logger.info(f"Position closed: {sym}")
+    if sym in active_positions:
+        del active_positions[sym]
+
+def manage_trailing(smart, trade_api):
+    for sym, pos in list(active_positions.items()):
+        try:
+            ltp = float(smart.ltpData(exchange, sym, pos["token"])["data"]["ltp"])
+        except Exception as e:
+            logger.warning(f"Failed LTP fetch for {sym}: {e}")
+            continue
+
+        entry = pos["entry"]
+        sl = pos["sl_price"]
+        tgt = pos["target_price"]
+
+        # BREAKEVEN SL logic: after profit_buffer points of profit
+        if pos["opt"] == "BUY":
+            if ltp >= entry + profit_buffer and sl < entry:
+                pos["sl_price"] = entry
+                logger.info(f"{sym} SL moved to breakeven at {entry}")
+
+            # Trailing stop loss adjustment
+            if ltp - sl >= trail_step_points:
+                new_sl = max(sl, ltp - stop_loss_points)
+                if new_sl != sl:
+                    pos["sl_price"] = new_sl
+                    logger.info(f"{sym} SL trailed up to {new_sl}")
+
+            # Trailing target adjustment
+            if ltp + target_points > tgt:
+                pos["target_price"] = ltp + target_points
+                logger.info(f"{sym} Target trailed up to {pos['target_price']}")
+
+            # Close position conditions
+            if ltp <= pos["sl_price"]:
+                logger.info(f"{sym} SL hit at {ltp}")
+                close_position(trade_api, sym, pos)
+            elif ltp >= pos["target_price"]:
+                logger.info(f"{sym} Target hit at {ltp}")
+                close_position(trade_api, sym, pos)
+
+        else:  # SELL position trailing logic (reverse)
+            if ltp <= entry - profit_buffer and sl > entry:
+                pos["sl_price"] = entry
+                logger.info(f"{sym} SL moved to breakeven at {entry}")
+
+            if sl - ltp >= trail_step_points:
+                new_sl = min(sl, ltp + stop_loss_points)
+                if new_sl != sl:
+                    pos["sl_price"] = new_sl
+                    logger.info(f"{sym} SL trailed down to {new_sl}")
+
+            if ltp - target_points < tgt:
+                pos["target_price"] = ltp - target_points
+                logger.info(f"{sym} Target trailed down to {pos['target_price']}")
+
+            if ltp >= pos["sl_price"]:
+                logger.info(f"{sym} SL hit at {ltp}")
+                close_position(trade_api, sym, pos)
+            elif ltp <= pos["target_price"]:
+                logger.info(f"{sym} Target hit at {ltp}")
+                close_position(trade_api, sym, pos)
+
+# ====== Main Loop ======
+def main():
+    master = get_master_list()
+    smart = SmartConnect(api_key)
+    totp = pyotp.TOTP(totp_secret).now()
+
+    if not smart.generateSession(client_code, mpin, totp).get("status"):
+        logger.error("Login failed")
+        sys.exit(1)
+
+    spot_token = get_spot_token(index_name, master)
+    if not spot_token:
+        logger.error("Spot token not found")
+        sys.exit(1)
+
+    trades_done = 0
+
+    while trades_done < max_trades_per_day:
+        pcr, oc = get_pcr(index_name)
+        fii_net, dii_net = get_fii_dii()
+        ce_sig = analyze_oi(oc, "CE")
+        pe_sig = analyze_oi(oc, "PE")
+        logger.info(f"PCR={pcr} | FII={fii_net} | CE_OI={ce_sig} | PE_OI={pe_sig}")
+
+        # Fetch candle data and calculate MA14 for confirmation
+        candles = get_candle_data(smart, spot_token)
+        ma14 = calculate_ma14(candles) if candles else None
+        if ma14 is None:
+            logger.warning("Insufficient candle data for MA14")
+            time.sleep(check_interval)
+            continue
+
+        # Get spot price and last candle close price for breakout confirmation
+        try:
+            spot = float(smart.ltpData("NSE", index_name, spot_token)["data"]["ltp"])
+            close_price = candles[-1][4]  # last candle close price
+        except Exception as e:
